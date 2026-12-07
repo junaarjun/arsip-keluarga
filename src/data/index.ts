@@ -23,7 +23,11 @@
 export {
   ArsipDataProvider,
   calendarDateToIso,
+  createIndexCache,
+  disconnectSession,
+  INDEX_CACHE_KEY,
   isoToCalendarDate,
+  loadIndexWithCache,
   runInitialIndexLoad,
   useArsipData,
   useIndex,
@@ -38,17 +42,24 @@ export type {
   ArsipDocumentHistoryEntry,
   ArsipIndex,
   ArsipProvider,
+  CachedIndexLoad,
+  IndexCache,
   UseIndexResult,
 } from "./arsip-data";
 export {
   connect,
   createGoogleTokenSource,
+  createLocalSessionStorage,
   getAccessToken,
+  getAccountHint,
   googleTokenSource,
   GoogleNotConnectedError,
+  hasSessionMarker,
   isConnected,
   killToken,
   revoke,
+  SESSION_MARKER_KEY,
+  trySilentConnect,
 } from "./google-token";
 export type {
   GisApi,
@@ -56,6 +67,7 @@ export type {
   GoogleTokenSource,
   GoogleTokenSourceDeps,
   ScopeGroup,
+  SessionStorageLike,
 } from "./google-token";
 export {
   GIS_SCRIPT_URL,
