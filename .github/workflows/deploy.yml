@@ -1,0 +1,106 @@
+# Deploy Arsip Keluarga ke GitHub Pages — kontrak arsitektur-oauth-deploy.md §4.2.
+# Satu-satunya jalur deploy: build dari sumber -> gerbang F-07a -> audit ->
+# build -> gerbang F-07b -> Pages artifact. dist/ tidak pernah di-commit manual.
+#
+# Pin actions: major + SHA diverifikasi ulang 7 Des 2026 terhadap panduan
+# resmi Vite "Deploying a Static Site -> GitHub Pages" (vite.dev):
+#   checkout v7, setup-node v7, configure-pages v6,
+#   upload-pages-artifact v5, deploy-pages v5.
+# Pengecualian: actions/upload-artifact v4 (penyimpan keluaran audit JSON)
+# ter-pin major saja — SHA-nya tidak tercantum di acuan Bimo/Vite.
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, gerbang, deploy
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install (npm ci)
+        run: npm ci
+
+      # ---- Gerbang sumber F-07a (sebelum build, §4.4) ----
+      - name: "F-07a: penjaga seed atas src/"
+        run: node scripts/guard-seed.mjs src
+
+      - name: "Audit: npm audit --audit-level=high"
+        run: |
+          set -o pipefail
+          npm audit --audit-level=high --json | tee npm-audit.json
+
+      - name: "Audit: simpan keluaran JSON sebagai artifact run"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-audit
+          path: npm-audit.json
+          if-no-files-found: warn
+
+      - name: Build
+        run: npm run build
+
+      # ---- Gerbang artefak F-07b (sesudah build, sebelum upload, §4.4) ----
+      - name: "F-07b: penjaga seed atas dist/"
+        run: node scripts/guard-seed.mjs dist
+
+      - name: "F-07b: pemindaian pola rahasia atas dist/"
+        run: |
+          set -euo pipefail
+          # Pola generik rahasia. Client ID OAuth BUKAN rahasia (publik by
+          # design untuk app statis) — sengaja TIDAK ada pola Client ID di sini.
+          if grep -rE 'AIza[0-9A-Za-z_-]{35}' dist/ >/dev/null; then
+            echo "::error::Pola kunci API Google ditemukan di dist/."
+            exit 1
+          fi
+          if grep -rE 'ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}' dist/ >/dev/null; then
+            echo "::error::Pola token GitHub ditemukan di dist/."
+            exit 1
+          fi
+          if grep -rE -- '-----BEGIN (RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----' dist/ >/dev/null; then
+            echo "::error::Blok PRIVATE KEY ditemukan di dist/."
+            exit 1
+          fi
+          # Literal dicari disusun dari fragmen agar berkas workflow ini
+          # sendiri tidak memuat string yang ia cari (kontaminasi diri).
+          if grep -rF 'client''_secret' dist/ >/dev/null; then
+            echo "::error::String client secret ditemukan di dist/."
+            exit 1
+          fi
+          echo "F-07b pemindaian rahasia: lolos."
+
+      - name: Configure Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
+
+      - name: Upload Pages artifact (dist/)
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+        with:
+          path: dist/
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
