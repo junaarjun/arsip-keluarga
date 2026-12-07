@@ -15,6 +15,18 @@
 // dibaca sebagai sinyal untuk menyelaraskan pola ATAU memperluas
 // tiruan ini — bukan otomatis vonis salah pada implementasi; catat di
 // laporan bila itu terjadi.
+//
+// Perluasan Rio 7 Des 2026 (spec perbaikan indeks, dicatat di
+// tahap-b/tes-merah-perbaikan-indeks-rio.md):
+//  (a) List files kini meniru batas halaman Drive asli: pageSize
+//      bawaan 100 (maks 1000), nextPageToken disertakan bila hasil
+//      terpotong, pageToken diterima untuk halaman berikutnya.
+//      Diperlukan K-3 (folder di antara >100 berkas saudara).
+//  (b) RecordedRequest kini juga merekam uploadType (dari query URL)
+//      dan body mentah (string), agar pola pembuatan berkas dapat
+//      dibuktikan dari catatan permintaan. Diperlukan K-8.
+// Kedua perluasan bersifat aditif: field baru pada catatan, dan
+// paginasi hanya mengubah hasil list bila jumlah hasil > pageSize.
 
 export interface FakeFile {
   id: string;
@@ -38,6 +50,10 @@ export interface RecordedRequest {
   method: string;
   url: string;
   authorization: string | null;
+  /** Nilai query uploadType pada URL (null bila tidak ada) — perluasan (b). */
+  uploadType: string | null;
+  /** Body mentah bila string, selain itu "" — perluasan (b). */
+  body: string;
 }
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
@@ -107,12 +123,14 @@ export class FakeGoogleServer {
     const url = new URL(String(input));
     const method = (init.method ?? "GET").toUpperCase();
     const headers = new Headers(init.headers ?? {});
+    const bodyText = typeof init.body === "string" ? init.body : "";
     this.requests.push({
       method,
       url: url.toString(),
       authorization: headers.get("authorization"),
+      uploadType: url.searchParams.get("uploadType"),
+      body: bodyText,
     });
-    const bodyText = typeof init.body === "string" ? init.body : "";
 
     if (url.hostname === "www.googleapis.com" || url.hostname === "upload.googleapis.com") {
       return this.handleGoogleApis(url, method, bodyText, init);
@@ -234,8 +252,19 @@ export class FakeGoogleServer {
     // ---------- Drive: files ----------
     if (path === "/drive/v3/files" && method === "GET") {
       const q = url.searchParams.get("q");
-      const list = [...this.files.values()].filter((f) => this.matchesQuery(f, q));
-      return this.json({ files: list.map((f) => this.meta(f)) });
+      const all = [...this.files.values()].filter((f) => this.matchesQuery(f, q));
+      // Paginasi ala Drive asli — perluasan (a): bawaan pageSize 100,
+      // pageToken = offset hasil berikutnya (token buram bagi pemanggil).
+      const rawSize = Number(url.searchParams.get("pageSize") ?? "100");
+      const pageSize = Number.isFinite(rawSize) && rawSize > 0 ? Math.min(Math.floor(rawSize), 1000) : 100;
+      const rawToken = Number(url.searchParams.get("pageToken") ?? "0");
+      const offset = Number.isFinite(rawToken) && rawToken > 0 ? Math.floor(rawToken) : 0;
+      const page = all.slice(offset, offset + pageSize);
+      const payload: Record<string, unknown> = { files: page.map((f) => this.meta(f)) };
+      if (offset + pageSize < all.length) {
+        payload.nextPageToken = String(offset + pageSize);
+      }
+      return this.json(payload);
     }
     if (path === "/drive/v3/files" && method === "POST") {
       let meta: Partial<FakeFile> = {};
