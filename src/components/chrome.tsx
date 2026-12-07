@@ -64,6 +64,22 @@ export function OfflineBanner() {
 }
 
 /**
+ * Label basi (A-03, pola keadaan §10.4 design.md): tampil selama
+ * indeks yang terlihat berasal dari cache lokal dan sinkron Drive
+ * belum selesai/gagal — redaksi sama dengan penanda basi di
+ * GoogleConnectionBanner, gaya visual sama dengan OfflineBanner
+ * (kelas ak-offline-banner). Hilang begitu data segar menggantikan
+ * cache (stale=false di useIndex).
+ */
+export function StaleBanner() {
+  return (
+    <div className="ak-offline-banner" role="status">
+      Data sesi sebelumnya bisa basi — belum tersinkron ke Google
+    </div>
+  );
+}
+
+/**
  * Banner keadaan BELUM TERHUBUNG ke Google + data basi (M-04 Satria).
  * Tampil selama token Google tidak ada di memori: data Drive belum
  * dimuat, dan data apa pun yang masih tampil dari sesi ini ditandai
