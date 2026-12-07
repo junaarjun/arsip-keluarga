@@ -1,0 +1,38 @@
+{
+  "dependencies": {
+    "@heroui/react": "3.2.8",
+    "@heroui/styles": "3.2.8",
+    "@internationalized/date": "3.12.4",
+    "@react-aria/ssr": "3.10.1",
+    "@react-aria/utils": "3.34.1",
+    "react": "19.3.1",
+    "react-aria": "3.53.1",
+    "react-aria-components": "1.22.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.3.5",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "8.4.1",
+    "vite-plugin-pwa": "2.0.0",
+    "vitest": "^5.1.2"
+  },
+  "name": "arsip-keluarga-heroui",
+  "private": true,
+  "scripts": {
+    "prebuild": "node scripts/guard-seed.mjs src",
+    "build": "tsc -b && vite build",
+    "postbuild": "node scripts/guard-seed.mjs dist",
+    "dev": "vite",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "guard:seed": "node scripts/guard-seed.mjs src"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
