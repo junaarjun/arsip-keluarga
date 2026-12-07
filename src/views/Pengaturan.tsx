@@ -6,7 +6,7 @@ import { Label } from "@heroui/react/label";
 import { Modal } from "@heroui/react/modal";
 import { TextField } from "@heroui/react/textfield";
 import { toast } from "@heroui/react/toast";
-import { revoke, useArsipData } from "../data";
+import { createIndexCache, disconnectSession, revoke, useArsipData } from "../data";
 import type { ArsipIndex } from "../data";
 import { DRAFT_LABEL } from "../lib/ui";
 
@@ -98,27 +98,38 @@ export function Pengaturan({
   } | null>(null);
   const docs = index?.documents || [];
 
-  // "Putuskan akses" (M-05): revoke() lapisan data mencabut token
-  // lewat GIS lalu membersihkan memori. Hasilnya WAJIB terlihat:
-  // sukses ditampilkan apa adanya; kegagalan — termasuk GIS gagal
-  // dimuat, di mana memori tetap dibersihkan tetapi error diteruskan
-  // lapisan data — ditampilkan sebagai error, bukan ditelan. Pada
-  // kedua hasil itu UI induk diberi tahu agar keadaan kembali ke
-  // belum-terhubung (token memori sudah tidak ada).
+  // "Putuskan akses" (M-05 + A-03, kontrak sesi §1.4 butir 3):
+  // komposisi resmi lapisan data disconnectSession({revoke, cache})
+  // — revoke() mencabut token lewat GIS, menghapus penanda sesi,
+  // dan membersihkan memori; lalu cache indeks lokal ikut
+  // dibersihkan. Sesudah ini refresh app TIDAK menyambung senyap
+  // lagi (penanda sudah hilang — konsekuensi yang benar). Hasilnya
+  // WAJIB terlihat: sukses ditampilkan apa adanya; kegagalan —
+  // termasuk GIS gagal dimuat, di mana penanda + memori tetap
+  // dibersihkan lapisan data tetapi error diteruskan — ditampilkan
+  // sebagai error, bukan ditelan; pada jalur gagal itu cache tetap
+  // dibersihkan di sini supaya tidak ada sisa metadata keluarga di
+  // perangkat. Pada kedua hasil UI induk diberi tahu agar keadaan
+  // kembali ke belum-terhubung.
   const handleRevoke = async () => {
     setRevokeBusy(true);
     setRevokeMsg(null);
+    // Cache = pembungkus tanpa-state atas INDEX_CACHE_KEY yang
+    // sama dengan yang dipakai useIndex — instance ini membersihkan
+    // kunci yang sama.
+    const cache = createIndexCache();
     try {
-      await revoke();
+      await disconnectSession({ revoke, cache });
       setRevokeMsg({
         kind: "success",
-        text: "Akses Google diputuskan. Token sudah dicabut dan dihapus dari memori — hubungkan lagi untuk memuat data Drive.",
+        text: "Akses Google diputuskan. Token dicabut dari Google dan dihapus dari memori; penanda sesi dan cache indeks di perangkat ikut dibersihkan — app tidak akan menyambung sendiri lagi. Hubungkan lagi untuk memuat data Drive.",
       });
     } catch (e) {
+      cache.clear();
       setRevokeMsg({
         kind: "error",
         text:
-          "Token di memori sudah dibersihkan, tetapi pencabutan akses di Google gagal: " +
+          "Token di memori, penanda sesi, dan cache indeks sudah dibersihkan, tetapi pencabutan akses di Google gagal: " +
           (e instanceof Error ? e.message : String(e)),
       });
     } finally {
