@@ -47,7 +47,11 @@ import { CalendarDate, parseDate } from "@internationalized/date";
 import "./vendor/seed.js";
 import "./vendor/local-provider.js";
 import { createGoogleProvider } from "./google-provider";
-import { GoogleNotConnectedError, googleTokenSource } from "./google-token";
+import {
+  GoogleNotConnectedError,
+  googleTokenSource,
+  type SessionStorageLike,
+} from "./google-token";
 import { resolveProviderMode } from "./provider-select";
 
 /* ---------- Tipe kontrak (cermin bentuk data lama, tidak diubah) ---------- */
@@ -147,13 +151,147 @@ function resolveActiveProvider(): ArsipProvider {
   }
   // Mode "google" (rilis): GoogleProvider TS yang teruji, token dari
   // sumber token GIS (memori saja); 401/403 dari API membuang token
-  // lewat onAuthError -> killToken (M-04).
+  // lewat onAuthError -> killToken (M-04). A-03: sebelum jatuh ke
+  // M-04, provider mencoba TEPAT SATU penyegaran senyap lewat
+  // trySilentConnect("drive") pada sumber token yang sama.
   return createGoogleProvider({
     fetchFn: (input: RequestInfo | URL, init?: RequestInit) =>
       fetch(input, init),
     getAccessToken: () => googleTokenSource.getAccessToken(),
     onAuthError: () => googleTokenSource.killToken(),
+    refreshSilently: () => googleTokenSource.trySilentConnect("drive"),
   });
+}
+
+/* ---------- Cache lokal indeks (Amandemen A-03) ---------- */
+
+/**
+ * Kunci cache indeks lokal. Isi cache = salinan JSON ArsipIndex
+ * terakhir yang tersinkron dari Drive — metadata dokumen keluarga,
+ * BUKAN token/kredensial apa pun (M-01 tidak tersentuh). Cache
+ * persisten di perangkat dan perenderannya tetap di balik gerbang
+ * PIN (keputusan Lead Q-3 atas A-03; vonis privasi final milik
+ * tinjauan keamanan gabungan).
+ */
+export const INDEX_CACHE_KEY = "arsip-keluarga-indeks-cache-v1";
+
+export interface IndexCache {
+  /** Indeks tersimpan, atau null bila kosong/rusak — tidak melempar. */
+  read(): ArsipIndex | null;
+  write(index: ArsipIndex): void;
+  clear(): void;
+}
+
+/** Pembungkus localStorage yang aman (pola readKey/writeKey App.tsx). */
+function defaultCacheStorage(): SessionStorageLike {
+  return {
+    getItem: (key) => {
+      try {
+        return typeof localStorage === "undefined"
+          ? null
+          : localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    },
+    setItem: (key, value) => {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(key, value);
+        }
+      } catch {
+        /* penyimpanan penuh/ditolak — cache oportunistik */
+      }
+    },
+    removeItem: (key) => {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.removeItem(key);
+        }
+      } catch {
+        /* abaikan */
+      }
+    },
+  };
+}
+
+export function createIndexCache(
+  storage?: SessionStorageLike,
+): IndexCache {
+  const store = storage ?? defaultCacheStorage();
+  return {
+    read(): ArsipIndex | null {
+      try {
+        const raw = store.getItem(INDEX_CACHE_KEY);
+        if (!raw) return null;
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") return null;
+        return parsed as ArsipIndex;
+      } catch {
+        // Cache kosong/rusak = tidak ada cache, bukan error (pemanggil
+        // tetap wajib sinkron ke Drive; lihat loadIndexWithCache).
+        return null;
+      }
+    },
+    write(index: ArsipIndex): void {
+      try {
+        store.setItem(INDEX_CACHE_KEY, JSON.stringify(index));
+      } catch {
+        /* abaikan — cache oportunistik */
+      }
+    },
+    clear(): void {
+      try {
+        store.removeItem(INDEX_CACHE_KEY);
+      } catch {
+        /* abaikan */
+      }
+    },
+  };
+}
+
+export interface CachedIndexLoad {
+  /** Dibaca SINKRON dari cache saat loadIndexWithCache dipanggil. */
+  cached: ArsipIndex | null;
+  /** true <=> cached != null (belum tersinkron: label basi wajib). */
+  stale: boolean;
+  /** Hasil sinkron Drive; menulis cache SEBELUM resolve. */
+  synced: Promise<ArsipIndex>;
+}
+
+/**
+ * Muat indeks dengan cache lokal lebih dulu (A-03): `cached` dibaca
+ * sinkron supaya Beranda bisa langsung merender data terakhir, dan
+ * `synced` menjalankan provider.getIndex() di belakangnya. Pada
+ * sukses, hasil sinkron ditulis ke cache SEBELUM `synced` resolve.
+ * Pada gagal, `synced` MENOLAK persis seperti getIndex() — F-08
+ * utuh: cache BUKAN fallback diam; pemanggil yang memutuskan
+ * menampilkan cached + label basi.
+ */
+export function loadIndexWithCache(
+  provider: ArsipProvider,
+  cache: IndexCache,
+): CachedIndexLoad {
+  const cached = cache.read();
+  const synced = (async (): Promise<ArsipIndex> => {
+    const fresh = await provider.getIndex();
+    cache.write(fresh);
+    return fresh;
+  })();
+  return { cached, stale: cached != null, synced };
+}
+
+/**
+ * Komposisi resmi tombol "Putuskan akses" (A-03): cabut sesi Google
+ * (revoke menghapus penanda sesi) LALU bersihkan cache indeks, jadi
+ * tidak ada sisa petunjuk akun / metadata keluarga di perangkat.
+ */
+export async function disconnectSession(deps: {
+  revoke: () => Promise<void>;
+  cache: IndexCache;
+}): Promise<void> {
+  await deps.revoke();
+  deps.cache.clear();
 }
 
 const ArsipDataContext = createContext<ArsipProvider | null>(null);
@@ -184,6 +322,14 @@ export function useArsipData(): ArsipProvider {
 export interface UseIndexResult {
   index: ArsipIndex | null;
   loading: boolean;
+  /**
+   * A-03 (§1.4 kontrak sesi): true selama indeks yang tampil berasal
+   * dari cache lokal dan BELUM digantikan hasil sinkron Drive —
+   * pemanggil WAJIB menandai tampilannya basi (banner/label yang
+   * sudah ada) selama field ini true. Field ADITIF: kontrak provider
+   * (getIndex) tidak berubah.
+   */
+  stale: boolean;
   reload: () => Promise<void>;
 }
 
@@ -226,16 +372,55 @@ export async function runInitialIndexLoad(
   }
 }
 
-/** Hook: indeks dokumen (getIndex) + status loading + reload manual. */
+/**
+ * Hook: indeks dokumen (getIndex) + status loading + reload manual.
+ *
+ * Mode Google (A-03, kontrak sesi §1.4 butir 2): muat CACHE-FIRST
+ * lewat loadIndexWithCache — cache lokal diterapkan ke state
+ * SEGERA (sinkron saat reload dipanggil) dengan stale=true, lalu
+ * hasil sinkron Drive menggantikannya dan stale kembali false.
+ * Sinkron gagal: error DILEMPAR persis seperti getIndex() (F-08
+ * utuh — jalur error terlihat pemanggil), indeks cache TETAP
+ * tampil dengan stale=true, bukan layar kosong.
+ * Mode lokal/dev ("local"): perilaku lama persis — getIndex()
+ * langsung, tanpa cache, stale selalu false.
+ */
 export function useIndex(): UseIndexResult {
   const data = useArsipData();
   const [index, setIndex] = useState<ArsipIndex | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [stale, setStale] = useState<boolean>(false);
 
   const reload = useCallback(async () => {
-    setLoading(true);
+    if (
+      resolveProviderMode(import.meta.env.VITE_ARSIP_PROVIDER) === "local"
+    ) {
+      setLoading(true);
+      try {
+        setIndex(await data.getIndex());
+        setStale(false);
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+    // Cache adalah pembungkus tanpa-state atas kunci localStorage
+    // yang sama (INDEX_CACHE_KEY): instance baru per muat setara
+    // dengan instance mana pun, termasuk yang dipakai tombol
+    // Putuskan untuk membersihkannya.
+    const { cached, synced } = loadIndexWithCache(data, createIndexCache());
+    if (cached != null) {
+      // Render cache SEGERA; sinkron berjalan di belakangnya.
+      setIndex(cached);
+      setStale(true);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
-      setIndex(await data.getIndex());
+      const fresh = await synced;
+      setIndex(fresh);
+      setStale(false);
     } finally {
       setLoading(false);
     }
@@ -249,7 +434,7 @@ export function useIndex(): UseIndexResult {
     void runInitialIndexLoad(reload);
   }, [reload]);
 
-  return { index, loading, reload };
+  return { index, loading, stale, reload };
 }
 
 /* ---------- Konversi tanggal ISO <-> CalendarDate (DatePicker) ---------- */
