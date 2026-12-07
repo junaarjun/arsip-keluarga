@@ -33,6 +33,18 @@ export interface GoogleProviderDeps {
    * sendiri tetap melempar Error terlihat — berhenti, bukan retry.
    */
   onAuthError?: () => void;
+  /**
+   * Penyegaran senyap (Amandemen A-03): pada respons 401/403, bila
+   * deps ini ada, provider memanggilnya TEPAT SATU kali sebelum
+   * jatuh ke jalur M-04. Mengembalikan true -> request asal diulang
+   * TEPAT satu kali dengan token baru dari getAccessToken();
+   * onAuthError TIDAK dipanggil pada jalur itu. false/melempar,
+   * atau pengulangan juga 401/403 -> jalur M-04 persis seperti
+   * tanpa deps ini. Tanpa deps ini: perilaku M-04 lama persis.
+   * Pengkabelan produksi (arsip-data.ts):
+   *   refreshSilently: () => googleTokenSource.trySilentConnect("drive")
+   */
+  refreshSilently?: () => Promise<boolean>;
   rootFolderName?: string;
   reminderCalendarName?: string;
   now?: () => Date;
@@ -44,7 +56,14 @@ type DocInput = Partial<ArsipDocument> & {
 };
 
 const DRIVE_BASE = "https://www.googleapis.com/drive/v3";
-const UPLOAD_BASE = "https://upload.googleapis.com/upload/drive/v3";
+// Cacat A (perbaikan fetch fase 1, diagnosis Rio): host
+// upload.googleapis.com TIDAK melayani CORS untuk endpoint ini
+// (preflight OPTIONS 404 tanpa Access-Control-Allow-Origin ->
+// fetch() menolak TypeError "Failed to fetch" sebelum request
+// terkirim). Host www.googleapis.com melayani preflight + respons
+// ber-ACAO untuk jalur upload yang sama, jadi UPLOAD_BASE memakai
+// host yang sama dengan DRIVE_BASE.
+const UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
 const CALENDAR_BASE = "https://www.googleapis.com/calendar/v3";
 const FOLDER_MIME = "application/vnd.google-apps.folder";
 const INDEX_FILE_NAME = "indeks.json";
@@ -83,6 +102,8 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
   async function request(
     url: string,
     init: RequestInit = {},
+    step?: string,
+    isAuthRetry = false,
   ): Promise<Response> {
     const token = await deps.getAccessToken();
     if (!token) {
@@ -92,8 +113,53 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
     }
     const headers = new Headers(init.headers ?? {});
     headers.set("Authorization", `Bearer ${token}`);
-    const res = await fetchFn(url, { ...init, headers });
+    let res: Response;
+    try {
+      res = await fetchFn(url, { ...init, headers });
+    } catch (err) {
+      // Kelemahan C (perbaikan fetch fase 1, spec diagnosis §3):
+      // penolakan di lapisan fetch (TypeError "Failed to fetch"
+      // dari CORS/jaringan) TIDAK boleh naik telanjang — bungkus
+      // dengan konteks langkah operasi + method + host/path tujuan
+      // supaya banner berikutnya terbaca. Pesan ini TIDAK PERNAH
+      // memuat nilai token, header otorisasi, atau isi sensitif:
+      // yang disebut hanya langkah, method, host, path, dan pesan
+      // penolakan fetch itu sendiri; nilai token yang mungkin
+      // muncul pada pesan asal tetap disaring keluar di bawah.
+      // Jalur respons HTTP (401/403 M-04 dan error berstatus di
+      // bawah) TIDAK melewati cabang ini dan tidak berubah.
+      const method = (init.method ?? "GET").toUpperCase();
+      let hostPath = url.split("?")[0];
+      try {
+        const u = new URL(url);
+        hostPath = `${u.hostname}${u.pathname}`;
+      } catch { /* URL tak terurai: pakai bentuk tanpa query */ }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = rawMsg.split(token).join("[disaring]");
+      const langkah = step ?? "permintaan Google";
+      throw new Error(
+        `Gagal memuat data Google pada langkah ${langkah}: ${method} ${hostPath} — lapisan fetch menolak (${safeMsg}). Periksa koneksi, lalu coba lagi.`,
+      );
+    }
     if (res.status === 401 || res.status === 403) {
+      // A-03 (di atas M-04): bila penyegaran senyap dikabelkan dan
+      // percobaan ini belum pernah menyegarkan, coba TEPAT SATU
+      // penyegaran. Berhasil -> ulangi request asal TEPAT satu kali
+      // (token diambil ulang dari getAccessToken() di awal request
+      // pengulangan); bendera isAuthRetry menjamin pengulangan
+      // TIDAK memicu penyegaran kedua — anti-loop terstruktur,
+      // tidak ada request ketiga dalam satu pemanggilan ini.
+      if (!isAuthRetry && deps.refreshSilently) {
+        let refreshed = false;
+        try {
+          refreshed = await deps.refreshSilently();
+        } catch {
+          refreshed = false;
+        }
+        if (refreshed) {
+          return request(url, init, step, true);
+        }
+      }
       // M-04: token ditolak Google -> pemilik token membuangnya dari
       // memori, lalu operasi BERHENTI dengan Error terlihat. Tidak
       // ada retry diam-diam dan tidak ada fallback ke data lokal.
@@ -114,8 +180,12 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
     return res;
   }
 
-  async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
-    const res = await request(url, init);
+  async function requestJson<T>(
+    url: string,
+    init: RequestInit = {},
+    step?: string,
+  ): Promise<T> {
+    const res = await request(url, init, step);
     return (await res.json()) as T;
   }
 
@@ -138,7 +208,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
       const data = await requestJson<{
         files?: DriveMeta[];
         nextPageToken?: string;
-      }>(url);
+      }>(url, {}, "listChildren (memuat daftar isi folder Drive)");
       all.push(...(data.files ?? []));
       pageToken = data.nextPageToken;
     } while (pageToken);
@@ -165,7 +235,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
         mimeType: FOLDER_MIME,
         parents: [parentId],
       }),
-    });
+    }, "createFolder (membuat folder Drive)");
   }
 
   async function ensureRootFolder(): Promise<DriveMeta> {
@@ -226,10 +296,14 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
     // diikuti PATCH media yang bila terputus menyisakan berkas
     // hantu. Body dibangun sebagai STRING (kontrak harness Rio:
     // parser multipart FakeGoogleServer hanya mendukung body
-    // string). Bagian isi mengikuti garis boundary secara langsung
-    // tanpa baris header terpisah: parser harness hanya menyisihkan
-    // garis boundary sesudah metadata, jadi baris header bagian isi
-    // akan tertangkap sebagai isi berkas dan merusak berkas JSON.
+    // string).
+    // Cacat B (perbaikan fetch fase 1, rumusan Satria Catatan-1):
+    // konstruksi multipart/related BAKU — SETIAP bagian membawa
+    // baris header Content-Type-nya sendiri diikuti baris kosong:
+    // bagian metadata "application/json; charset=UTF-8", bagian isi
+    // mimeType berkas. Konstruksi lama (bagian isi tanpa header)
+    // ditolak UploadServer asli 400 "Malformed multipart body.";
+    // parser harness kini ketat meniru penolakan itu.
     const boundary = "ArsipKeluargaBoundary7MA4YWxkTrZu0gW";
     const metadata = JSON.stringify({ name, mimeType, parents: [parentId] });
     const body =
@@ -237,25 +311,28 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
       `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
       `${metadata}\r\n` +
       `--${boundary}\r\n` +
+      `Content-Type: ${mimeType}\r\n\r\n` +
       `${content}\r\n` +
       `--${boundary}--`;
     return requestJson<DriveMeta>(`${UPLOAD_BASE}/files?uploadType=multipart`, {
       method: "POST",
       headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
       body,
-    });
+    }, "uploadNewFile (mengunggah berkas baru ke Drive)");
   }
 
   async function updateFileContent(fileId: string, content: string): Promise<void> {
     await request(`${UPLOAD_BASE}/files/${encodeURIComponent(fileId)}?uploadType=media`, {
       method: "PATCH",
       body: content,
-    });
+    }, "updateFileContent (menulis isi berkas Drive)");
   }
 
   async function downloadFile(fileId: string): Promise<string> {
     const res = await request(
       `${DRIVE_BASE}/files/${encodeURIComponent(fileId)}?alt=media`,
+      {},
+      "downloadFile (mengunduh isi berkas Drive)",
     );
     return res.text();
   }
@@ -270,7 +347,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: "{}",
-    });
+    }, "moveFile (memindahkan berkas Drive)");
   }
 
   /* ---------- indeks.json (design.md §4) ---------- */
@@ -317,6 +394,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ name: backupName }),
           },
+          "writeIndex (mengganti nama cadangan indeks)",
         );
       } else {
         await uploadNewFile(backupName, root.id, previous, "application/json");
@@ -383,7 +461,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
   ): Promise<string | null> {
     const data = await requestJson<{
       items?: Array<{ id: string; summary: string }>;
-    }>(`${CALENDAR_BASE}/users/me/calendarList`);
+    }>(`${CALENDAR_BASE}/users/me/calendarList`, {}, "findReminderCalendarId (memuat daftar kalender)");
     const found = (data.items ?? []).find(
       (c) => c.summary === reminderCalendarName,
     );
@@ -393,7 +471,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ summary: reminderCalendarName }),
-    });
+    }, "findReminderCalendarId (membuat kalender pengingat)");
     return created.id;
   }
 
@@ -416,6 +494,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
             end: { date: shiftDate(date, 1) },
           }),
         },
+        "createReminderEvents (membuat event pengingat)",
       );
       ids.push(ev.id);
     }
@@ -427,7 +506,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
     if (!calId) return;
     const data = await requestJson<{
       items?: Array<{ id: string; description?: string }>;
-    }>(`${CALENDAR_BASE}/calendars/${encodeURIComponent(calId)}/events`);
+    }>(`${CALENDAR_BASE}/calendars/${encodeURIComponent(calId)}/events`, {}, "deleteReminderEvents (memuat daftar event pengingat)");
     const stored = new Set(
       ((doc as DocInput).calendarEventIds ?? []) as string[],
     );
@@ -443,6 +522,7 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
         await request(
           `${CALENDAR_BASE}/calendars/${encodeURIComponent(calId)}/events/${encodeURIComponent(ev.id)}`,
           { method: "DELETE" },
+          "deleteReminderEvents (menghapus event pengingat)",
         );
       }
     }
