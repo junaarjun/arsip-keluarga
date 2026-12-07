@@ -77,6 +77,21 @@ export interface GisApi {
   };
 }
 
+/** Bentuk minimal penyimpanan sesi (pola injeksi; localStorage cocok). */
+export interface SessionStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+/**
+ * Kunci penanda sesi persisten (Amandemen A-03). Nilai pada kunci ini
+ * HANYA JSON { version: 1, connected: true, emailHint: string | null }
+ * — data non-rahasia. Token TIDAK PERNAH menjadi bagian nilai ini
+ * (M-01 utuh: token tetap hanya di memori modul ini).
+ */
+export const SESSION_MARKER_KEY = "arsip-keluarga-sesi-v1";
+
 export interface GoogleTokenSourceDeps {
   /** Pemuatan GIS yang bisa disuntikkan (tes memakai tiruan). */
   loadGis?: () => Promise<GisApi>;
@@ -86,11 +101,28 @@ export interface GoogleTokenSourceDeps {
   clientId?: string;
   /** Margin aman sebelum kedaluwarsa (ms); bawaan 60 detik (M-03). */
   expiryMarginMs?: number;
+  /**
+   * Penyimpanan penanda sesi (A-03). Bawaan produksi: pembungkus
+   * localStorage yang aman (try/catch) bila localStorage tersedia;
+   * tanpa localStorage penanda tidak ditulis sama sekali.
+   */
+  storage?: SessionStorageLike;
+  /**
+   * Petunjuk email akun, dipanggil SESUDAH token berhasil diperoleh
+   * (gestur atau senyap) dengan token yang baru terbit. Bawaan
+   * produksi: Drive about.get?fields=user (keputusan Lead Q-1 —
+   * tercakup scope Drive S-01, tanpa scope OAuth baru). Gagal ->
+   * null; kegagalan petunjuk TIDAK menggagalkan koneksi.
+   */
+  fetchAccountHint?: (accessToken: string) => Promise<string | null>;
 }
 
 export interface GoogleTokenSource {
   getAccessToken: () => Promise<string>;
   connect: (scopeGroup: ScopeGroup) => Promise<void>;
+  trySilentConnect: (scopeGroup?: ScopeGroup) => Promise<boolean>;
+  hasSessionMarker: () => boolean;
+  getAccountHint: () => string | null;
   revoke: () => Promise<void>;
   killToken: () => void;
   isConnected: () => boolean;
@@ -155,6 +187,79 @@ function defaultLoadGis(): Promise<GisApi> {
   return gisPromise;
 }
 
+/* ---------- Penanda sesi: penyimpanan lokal aman + petunjuk bawaan ---------- */
+
+/** Pembungkus localStorage yang aman (pola readKey/writeKey App.tsx). */
+export function createLocalSessionStorage(): SessionStorageLike {
+  return {
+    getItem: (key) => {
+      try {
+        return typeof localStorage === "undefined"
+          ? null
+          : localStorage.getItem(key);
+      } catch {
+        return null;
+      }
+    },
+    setItem: (key, value) => {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(key, value);
+        }
+      } catch {
+        /* penyimpanan penuh/ditolak — penanda bersifat oportunistik */
+      }
+    },
+    removeItem: (key) => {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.removeItem(key);
+        }
+      } catch {
+        /* abaikan */
+      }
+    },
+  };
+}
+
+function hasLocalStorage(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage != null;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Petunjuk email bawaan produksi (keputusan Lead Q-1): Drive
+ * about.get?fields=user memakai token yang baru terbit — di dalam
+ * scope Drive S-01 yang sudah ada, TANPA scope OAuth baru. Gagal /
+ * menolak -> null (penanda tetap ditulis dengan emailHint null).
+ */
+async function fetchDriveAccountHint(
+  accessToken: string,
+): Promise<string | null> {
+  try {
+    const res = await fetch(
+      "https://www.googleapis.com/drive/v3/about?fields=user",
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      user?: { emailAddress?: string };
+    };
+    return data.user?.emailAddress ?? null;
+  } catch {
+    return null;
+  }
+}
+
+interface SessionMarker {
+  version: 1;
+  connected: true;
+  emailHint: string | null;
+}
+
 /* ---------- Pabrik sumber token ---------- */
 
 export function createGoogleTokenSource(
@@ -164,6 +269,14 @@ export function createGoogleTokenSource(
   const now = deps.now ?? (() => Date.now());
   const clientId = deps.clientId ?? GOOGLE_CLIENT_ID;
   const expiryMarginMs = deps.expiryMarginMs ?? 60_000;
+  // Penanda hanya ditulis bila ada penyimpanan nyata: injeksi tes,
+  // atau localStorage browser. Di luar itu (mis. lingkungan node
+  // tanpa injeksi) penanda nonaktif dan petunjuk tidak pernah
+  // dipanggil — tidak ada akses jaringan dari jalur penanda.
+  const storage: SessionStorageLike | null =
+    deps.storage ?? (hasLocalStorage() ? createLocalSessionStorage() : null);
+  const fetchAccountHint =
+    deps.fetchAccountHint ?? fetchDriveAccountHint;
 
   // M-01: SATU-SATUNYA tempat token hidup — variabel modul/pabrik ini.
   let accessToken: string | null = null;
@@ -178,6 +291,66 @@ export function createGoogleTokenSource(
     return accessToken != null && now() < expiresAtMs - expiryMarginMs;
   }
 
+  /* ---------- Penanda sesi (A-03): HANYA data non-rahasia ---------- */
+
+  function readMarker(): SessionMarker | null {
+    if (!storage) return null;
+    try {
+      const raw = storage.getItem(SESSION_MARKER_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<SessionMarker>;
+      if (!parsed || parsed.connected !== true) return null;
+      return {
+        version: 1,
+        connected: true,
+        emailHint:
+          typeof parsed.emailHint === "string" ? parsed.emailHint : null,
+      };
+    } catch {
+      // Penanda rusak = dianggap tidak ada penanda, tidak melempar.
+      return null;
+    }
+  }
+
+  function hasSessionMarker(): boolean {
+    return readMarker() != null;
+  }
+
+  function getAccountHint(): string | null {
+    return readMarker()?.emailHint ?? null;
+  }
+
+  function removeMarker(): void {
+    if (!storage) return;
+    try {
+      storage.removeItem(SESSION_MARKER_KEY);
+    } catch {
+      /* abaikan */
+    }
+  }
+
+  /**
+   * Tulis penanda sesudah token berhasil diperoleh. Isi penanda
+   * HANYA { version, connected, emailHint } — token yang dipakai
+   * untuk mengambil petunjuk TIDAK PERNAH ditulis (M-01). Kegagalan
+   * petunjuk/penyimpanan tidak menggagalkan koneksi.
+   */
+  async function persistMarker(token: string): Promise<void> {
+    if (!storage) return;
+    let emailHint: string | null = null;
+    try {
+      emailHint = await fetchAccountHint(token);
+    } catch {
+      emailHint = null;
+    }
+    const marker: SessionMarker = { version: 1, connected: true, emailHint };
+    try {
+      storage.setItem(SESSION_MARKER_KEY, JSON.stringify(marker));
+    } catch {
+      /* abaikan — penanda oportunistik, koneksi tetap sah */
+    }
+  }
+
   async function getAccessToken(): Promise<string> {
     // Sengaja TIDAK memuat GIS / memicu popup (O-03): panggilan data
     // tanpa token yang berlaku adalah keadaan "belum terhubung".
@@ -188,7 +361,13 @@ export function createGoogleTokenSource(
     return accessToken as string;
   }
 
-  async function connect(scopeGroup: ScopeGroup): Promise<void> {
+  /**
+   * Inti perolehan token: TEPAT SATU initTokenClient + SATU
+   * requestAccessToken({ prompt: "" }). Dipakai connect() (gestur)
+   * dan trySilentConnect() (senyap) — perbedaan keduanya hanya
+   * pemicu dan penanganan kegagalan, bukan alur GIS-nya.
+   */
+  async function requestToken(scopeGroup: ScopeGroup): Promise<void> {
     const scope = SCOPES[scopeGroup];
     let gis: GisApi;
     try {
@@ -239,7 +418,39 @@ export function createGoogleTokenSource(
     });
   }
 
+  async function connect(scopeGroup: ScopeGroup): Promise<void> {
+    await requestToken(scopeGroup);
+    // A-03: sesudah gestur berhasil, tulis penanda + petunjuk.
+    await persistMarker(accessToken as string);
+  }
+
+  /**
+   * Penyambungan ulang diam-diam (A-03): tanpa penanda -> resolve
+   * false dan GIS TIDAK dimuat sama sekali. Dengan penanda -> tepat
+   * satu percobaan senyap; gagal (respons error / error_callback /
+   * GIS gagal muat) -> resolve false TANPA melempar, memori bersih,
+   * tanpa percobaan kedua. Penanda DIPERTAHANKAN pada kegagalan
+   * (keputusan Lead Q-2: kegagalan bisa sesaat).
+   */
+  async function trySilentConnect(
+    scopeGroup: ScopeGroup = "drive",
+  ): Promise<boolean> {
+    if (!hasSessionMarker()) return false;
+    try {
+      await requestToken(scopeGroup);
+    } catch {
+      clear();
+      return false;
+    }
+    await persistMarker(accessToken as string);
+    return true;
+  }
+
   async function revoke(): Promise<void> {
+    // A-03: penanda dihapus pada SEMUA jalur revoke — termasuk
+    // jalur tanpa token memori (app baru dibuka, pengguna menekan
+    // Putuskan sebelum token sempat terbit).
+    removeMarker();
     const token = accessToken;
     if (!token) {
       clear();
@@ -258,6 +469,8 @@ export function createGoogleTokenSource(
 
   function killToken(): void {
     // M-06: kait auto-lock — token mati seketika, tanpa panggilan GIS.
+    // A-03: penanda SENGAJA TIDAK dihapus di sini — sesudah auto-lock
+    // lalu buka PIN, trySilentConnect harus masih menemukan penanda.
     clear();
   }
 
@@ -265,12 +478,28 @@ export function createGoogleTokenSource(
     return hasValidToken();
   }
 
-  return { getAccessToken, connect, revoke, killToken, isConnected };
+  return {
+    getAccessToken,
+    connect,
+    trySilentConnect,
+    hasSessionMarker,
+    getAccountHint,
+    revoke,
+    killToken,
+    isConnected,
+  };
 }
 
 /* ---------- Sumber token bawaan (singleton app) ---------- */
 
-export const googleTokenSource: GoogleTokenSource = createGoogleTokenSource();
+// Pengkabelan produksi A-03: storage lokal perangkat (pembungkus
+// localStorage aman) + fetchAccountHint bawaan Drive about.get
+// (keputusan Lead Q-1) — keduanya bawaan pabrik di atas, dinyatakan
+// eksplisit di sini supaya titik kabelnya terbaca satu tempat.
+export const googleTokenSource: GoogleTokenSource = createGoogleTokenSource({
+  storage: createLocalSessionStorage(),
+  fetchAccountHint: fetchDriveAccountHint,
+});
 
 /** Kontrak UI: token memori yang masih berlaku, atau lempar GoogleNotConnectedError. */
 export const getAccessToken: () => Promise<string> =
@@ -279,6 +508,19 @@ export const getAccessToken: () => Promise<string> =
 /** Kontrak UI (gestur pengguna): jalankan alur GIS untuk kelompok scope. */
 export const connect: (scopeGroup: ScopeGroup) => Promise<void> =
   googleTokenSource.connect;
+
+/** Kontrak UI (A-03): coba sambung ulang diam-diam bila penanda ada. */
+export const trySilentConnect: (
+  scopeGroup?: ScopeGroup,
+) => Promise<boolean> = googleTokenSource.trySilentConnect;
+
+/** Kontrak UI (A-03): apakah penanda sesi tersimpan di perangkat ini. */
+export const hasSessionMarker: () => boolean =
+  googleTokenSource.hasSessionMarker;
+
+/** Kontrak UI (A-03): petunjuk email akun terakhir terhubung, bila ada. */
+export const getAccountHint: () => string | null =
+  googleTokenSource.getAccountHint;
 
 /** Kontrak UI (tombol "Putuskan akses", M-05): cabut + bersihkan token. */
 export const revoke: () => Promise<void> = googleTokenSource.revoke;
