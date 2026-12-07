@@ -6,6 +6,7 @@ import {
   isConnected,
   killToken,
   resolveProviderMode,
+  trySilentConnect,
   useArsipData,
   useIndex,
 } from "./data";
@@ -15,6 +16,7 @@ import {
   GoogleConnectionBanner,
   OfflineBanner,
   PinPad,
+  StaleBanner,
   VIEW_TITLES,
 } from "./components/chrome";
 import type { View } from "./components/chrome";
@@ -456,8 +458,11 @@ function PinGate({ onUnlock }: { onUnlock: () => void }) {
 /*   dari state UI dan dimuat ulang sesudah buka kunci (A-04 butir 2). */
 /* - Token OAuth (Tahap B aktif): mengunci WAJIB ikut membunuh token  */
 /*   Google di memori (M-06) — kunci PIN menutup akses Drive          */
-/*   sungguhan, bukan hanya UI. Sesudah buka kunci, pengguna          */
-/*   menghubungkan lagi lewat tombol Hubungkan (gestur).               */
+/*   sungguhan, bukan hanya UI. killToken TIDAK menghapus penanda    */
+/*   sesi (A-03), jadi sesudah buka kunci app mencoba menyambung      */
+/*   ulang diam-diam SATU kali (trySilentConnect di UnlockedShell);   */
+/*   tombol Hubungkan (gestur) tetap jalur bila penyambungan senyap   */
+/*   gagal atau penanda tidak ada.                                    */
 /* ------------------------------------------------------------------ */
 
 function killOAuthTokenOnLock(): void {
@@ -477,7 +482,7 @@ function UnlockedShell({ onLock }: { onLock: () => void }) {
   const [detail, setDetail] = useState<ArsipDocument | null>(null);
   const [filterCats, setFilterCats] = useState<Set<string>>(new Set());
   const [online, setOnline] = useState<boolean>(navigator.onLine);
-  const { index, loading, reload: rawReload } = useIndex();
+  const { index, loading, stale, reload: rawReload } = useIndex();
   const data = useArsipData();
 
   /* ----- Keadaan koneksi Google (Tahap B, wilayah UI) -----
@@ -528,6 +533,42 @@ function UnlockedShell({ onLock }: { onLock: () => void }) {
       setLoadError(errMsg(e));
     }
   }, [rawReload, googleMode]);
+
+  // Picu senyap A-03 (kontrak sesi §1.4 butir 1): SATU kali per
+  // pembukaan gerbang PIN — UnlockedShell hanya ter-mount sesudah
+  // PIN lolos dan ter-unmount saat kunci, jadi efek mount = satu
+  // pembukaan; ref penjaga menahan pemanggilan ganda StrictMode
+  // (dev) dan render ulang. TIDAK pernah jalan sebelum PIN terbuka
+  // (komponen ini belum ada saat PinGate tampil) dan tidak jalan di
+  // mode lokal. Tanpa penanda, lapisan token resolve false TANPA
+  // menyentuh GIS sama sekali; hasil false = keadaan belum
+  // terhubung yang sudah ada (banner + tombol Hubungkan), TANPA
+  // error baru. Hasil true = muat/segarkan indeks seperti alur
+  // terhubung biasa lewat reload terbungkus di atas.
+  const silentTriedRef = useRef(false);
+  useEffect(() => {
+    if (!googleMode || silentTriedRef.current) return;
+    silentTriedRef.current = true;
+    let cancelled = false;
+    void (async () => {
+      let ok = false;
+      try {
+        ok = await trySilentConnect("drive");
+      } catch {
+        // Kontrak lapisan token: trySilentConnect tidak melempar;
+        // jaga-jaga — kegagalan senyap bukan error baru bagi UI.
+        ok = false;
+      }
+      if (cancelled) return;
+      if (ok) {
+        setConnected(true);
+        await reload();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [googleMode, reload]);
 
   // Gestur pengguna: hubungkan Drive (scope inkremental kelompok
   // "drive"). Sesudah berhasil, indeks DIMUAT ULANG dari provider
@@ -603,6 +644,12 @@ function UnlockedShell({ onLock }: { onLock: () => void }) {
     <>
       <Toast.Provider placement="bottom" />
       {!online && <OfflineBanner />}
+      {/* A-03: terhubung tetapi indeks yang tampil masih cache yang
+          belum tersinkron → label basi tetap tampil sampai sinkron
+          menggantikannya. Keadaan belum-terhubung ditandai oleh
+          GoogleConnectionBanner di bawah (redaksi basi yang sama);
+          keadaan luring ditandai OfflineBanner di atas. */}
+      {online && connected && stale && index && <StaleBanner />}
       <div className="ak-shell">
         <header
           style={{
