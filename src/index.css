@@ -1,0 +1,365 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+/* Arsip Keluarga — lapisan kustom di atas HeroUI (design.md §10 mengikat).
+   R-5: target sentuh >=48px ditegakkan di sini untuk elemen sentuh utama. */
+@layer components {
+  .touch-target {
+    min-height: 48px;
+    min-width: 48px;
+  }
+}
+
+:root {
+  --ak-blue: #1a56db;
+
+  /* Poles HeroUI (keputusan Jun 6 Des 2026, opsi 2; QC Frank temuan 3):
+     radius mengikuti token design.md §10.1 — rentang 12–16px, MAKS 16px.
+     HeroUI menurunkan skala radius dari --radius (bawaan 0.5rem):
+     2xl = --radius*2 (chip, sheet) dan 3xl = --radius*3 (kartu, dialog
+     modal, toast), 4xl = --radius*4. Bawaan library menghasilkan
+     16/24/32px — di luar token pada permukaan besar.
+     Lapisan tema kita menimpa hasil turunannya langsung (bukan --radius,
+     supaya turunan kecil xs–lg untuk detail ikon/field tidak ikut
+     menyusut): permukaan besar dipatok 16px. Chip memang pola pill §10,
+     tetapi radius terukurnya tetap 16px karena tingginya ±20px.
+     Field formulir (--field-radius = --radius*1.5 = 12px) sudah di dalam
+     rentang token dan tidak diubah.
+     CATATAN tombol: utilitas rounded-3xl pada .button terkompilasi Tailwind
+     menjadi calc(var(--radius) * 3) secara harfiah (bukan var(--radius-3xl)),
+     jadi tombol diatur lewat aturan .button di ekor berkas ini. */
+  --radius-2xl: 1rem; /* 16px — chip, sheet (sama seperti bawaan) */
+  --radius-3xl: 1rem; /* 16px — kartu, tombol, modal, toast (dari 24px) */
+  --radius-4xl: 1rem; /* 16px — permukaan besar lain (dari 32px) */
+
+  /* Poles HeroUI (QC Frank temuan 1, cara b): toast diturunkan SATU lapis
+     di bawah overlay HeroUI. Bawaan library --z-index-toast =
+     --z-index-overlay + 1, sehingga toast melukis DI ATAS modal/sheet dan
+     menutupi strip tombol konfirmasi selama toast hidup (±4 dtk), walau
+     ketukan sudah tembus (perbaikan T-01). Dengan toast di bawah overlay,
+     modal/sheet selalu tampil utuh di atasnya; toast tetap di atas konten
+     halaman, bottom nav (z 40), dan overlay Detail kustom (z 50) karena
+     --z-index-overlay bernilai 100000. Isi, posisi, timeout, dan aturan
+     pointer-events T-01 pada .toast tidak berubah. */
+  --z-index-toast: calc(var(--z-index-overlay) - 1);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: #f6f7f9;
+  color: #111827;
+}
+
+.ak-shell {
+  max-width: 720px;
+  margin: 0 auto;
+  min-height: 100dvh;
+  padding-bottom: calc(84px + env(safe-area-inset-bottom));
+}
+
+@media (min-width: 900px) {
+  .ak-shell {
+    max-width: 960px;
+  }
+  .ak-wide-2col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+}
+
+/* BottomNav kustom (§10.2) — tidak ada di HeroUI */
+.ak-bottomnav {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: center;
+  background: #ffffff;
+  border-top: 1px solid #e5e7eb;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.ak-bottomnav-inner {
+  display: flex;
+  width: 100%;
+  max-width: 720px;
+}
+.ak-navitem {
+  flex: 1;
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  font-size: 11px;
+  color: #4b5563;
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 6px 0;
+}
+.ak-navitem.is-active {
+  color: var(--ak-blue);
+  font-weight: 600;
+}
+.ak-navitem-center {
+  margin-top: -18px;
+}
+.ak-navitem-center .ak-plus-circle {
+  width: 52px;
+  height: 52px;
+  border-radius: 999px;
+  background: var(--ak-blue);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 26px;
+  box-shadow: 0 4px 12px rgba(26, 86, 219, 0.4);
+  border: 3px solid #fff;
+}
+
+/* PinPad kustom */
+.ak-pin-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  border: 2px solid #9ca3af;
+}
+.ak-pin-dot.filled {
+  background: var(--ak-blue);
+  border-color: var(--ak-blue);
+}
+.ak-pin-key {
+  min-height: 56px;
+  min-width: 56px;
+  font-size: 22px;
+  border-radius: 999px;
+  border: none;
+  background: #eef2ff;
+  cursor: pointer;
+}
+.ak-pin-key:active {
+  background: #dbeafe;
+}
+@keyframes ak-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-8px); }
+  40% { transform: translateX(8px); }
+  60% { transform: translateX(-6px); }
+  80% { transform: translateX(6px); }
+}
+.ak-shake {
+  animation: ak-shake 0.4s ease;
+}
+
+/* Chip rows: bisa digeser horizontal, tanpa scroll halaman */
+.ak-chiprow {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 4px 0;
+  scrollbar-width: none;
+}
+.ak-chiprow::-webkit-scrollbar {
+  display: none;
+}
+.ak-chipwrap {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+}
+
+/* PhotoGrid kustom: 3 kolom */
+.ak-photogrid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+.ak-photocell {
+  aspect-ratio: 1;
+  border-radius: 10px;
+  background: #e5e7eb;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 10px;
+  color: #374151;
+  border: none;
+  cursor: pointer;
+  min-height: 48px;
+  padding: 6px;
+  text-align: center;
+  word-break: break-word;
+}
+.ak-sticky-month {
+  position: sticky;
+  top: 0;
+  background: #f6f7f9;
+  padding: 8px 0 4px;
+  font-weight: 600;
+  font-size: 14px;
+  z-index: 5;
+}
+.ak-search-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: #f6f7f9;
+  padding: 8px 0;
+}
+
+.ak-thumb {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  border-radius: 10px;
+  background: #e5e7eb;
+  overflow: hidden;
+  flex: none;
+}
+.ak-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* P-10h (observasi Rio): area sentuh tombol hapus thumbnail >=48px (§10).
+   Kotak tombol 48x48 transparan; glyph visual tetap lingkaran 28px di
+   pojok kanan-atas thumbnail, persis posisi sebelumnya. */
+.ak-thumb-remove {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 48px;
+  height: 48px;
+  border: none;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+  line-height: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  padding: 2px;
+}
+.ak-thumb-remove-glyph {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.75);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  flex: none;
+}
+
+/* Stepper kustom */
+.ak-stepper {
+  display: flex;
+  gap: 4px;
+  list-style: none;
+  padding: 0;
+  margin: 0 0 16px;
+}
+.ak-stepper li {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #6b7280;
+  min-height: 48px;
+}
+.ak-stepper .ak-step-num {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: #e5e7eb;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  flex: none;
+}
+.ak-stepper li.is-active {
+  color: var(--ak-blue);
+  font-weight: 600;
+}
+.ak-stepper li.is-active .ak-step-num {
+  background: var(--ak-blue);
+  color: #fff;
+}
+.ak-stepper li.is-done .ak-step-num {
+  background: #16a34a;
+  color: #fff;
+}
+
+.ak-offline-banner {
+  background: #fef3c7;
+  color: #92400e;
+  text-align: center;
+  font-size: 13px;
+  padding: 8px 12px;
+}
+
+/* T-01 (GAGAL paritas Rio): toast HeroUI mencegat ketukan di strip bawah.
+   Akar masalah di @heroui/styles (toast.css): .toast-region sudah
+   pointer-events:none, tetapi .toast diberi pointer-events:auto sehingga
+   badan toast (358x48 di bawah-tengah) menangkap semua ketukan pada
+   tombol di belakangnya selama toast tampil.
+   Perbaikan akar di lapisan kita: badan toast dibuat tembus ketuk
+   (pointer-events:none) — klik jatuh ke kontrol di belakang toast —
+   sementara kontrol yang memang interaktif di dalam toast tetap
+   menangkap pointer: tombol Close (hanya pada toast frontmost/expanded
+   yang tidak sedang exiting/hidden, mengikuti semantik bawaan HeroUI)
+   dan tombol aksi toast. Isi/redaksi, posisi, dan timeout auto-dismiss
+   tidak berubah. Konsekuensi yang disadari: hover mouse di atas badan
+   toast tidak lagi menjeda timer auto-dismiss (jeda hanya terjadi saat
+   pointer berada di atas Close/aksi atau fokus keyboard masuk region);
+   justru ini menutup fakta pembatas Rio bahwa toast Unduh bertahan
+   bermenit-menit karena pointer parkir di zona bawah. */
+.toast {
+  pointer-events: none;
+}
+.toast[data-frontmost="true"]:not([data-exiting="true"]):not([data-hidden="true"])
+  .toast__close-button,
+.toast[data-frontmost="true"]:not([data-exiting="true"]):not([data-hidden="true"])
+  [data-slot="toast-close"],
+.toast[data-expanded="true"]:not([data-exiting="true"]):not([data-hidden="true"])
+  .toast__close-button,
+.toast[data-expanded="true"]:not([data-exiting="true"]):not([data-hidden="true"])
+  [data-slot="toast-close"],
+.toast .toast__action,
+.toast [data-slot="toast-action-button"] {
+  pointer-events: auto;
+}
+
+/* Poles HeroUI — radius tombol & popover pemilih tanggal (token §10.1,
+   lanjutan blok --radius-* di :root atas). .button terkompilasi sebagai
+   calc(var(--radius) * 3) = 24px (pill penuh pada tinggi 40–48px), tidak
+   membaca var(--radius-3xl); popover DatePicker terkompilasi sebagai
+   min(32px, calc(var(--radius) * 2.5)) = 20px. Keduanya permukaan yang
+   diatur token, jadi dipatok 16px di lapisan kita. Aturan tanpa layer di
+   berkas ini memang mengalahkan aturan berkomponen HeroUI yang ber-layer
+   (mekanisme yang sama dengan perbaikan T-01 di atas). Sel kalender di
+   dalam popover adalah elemen kecil sekelas chip — pola pill §10 —
+   dan tidak diubah. */
+.button {
+  border-radius: 16px;
+}
+.date-picker__popover {
+  border-radius: 16px;
+}
