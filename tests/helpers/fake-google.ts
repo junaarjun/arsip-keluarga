@@ -27,6 +27,29 @@
 //      dibuktikan dari catatan permintaan. Diperlukan K-8.
 // Kedua perluasan bersifat aditif: field baru pada catatan, dan
 // paginasi hanya mengubah hasil list bila jumlah hasil > pageSize.
+//
+// Perluasan Rio 7 Des 2026 (spec diagnosis fetch §2–§3, tes merah
+// fase 1 — tahap-b/tes-merah-perbaikan-fetch-rio.md):
+//  (c) Parser multipart kini KETAT meniru UploadServer asli pada
+//      titik yang terbukti di diagnosis-fetch-rio.md §4: setiap
+//      bagian multipart WAJIB membawa header bagiannya sendiri
+//      (minimal "Content-Type:"); body yang bagian isinya tanpa
+//      header ditolak 400 dengan body teks persis gaya asli
+//      "Malformed multipart body." — bukan lagi diterima diam.
+//      Parser lama menerima body cacat itu (ia hanya memotong garis
+//      boundary sesudah JSON metadata), sehingga cacat B provider
+//      lolos semua tes dan baru gagal di Drive asli.
+//  (d) RecordedRequest kini juga merekam host + path URL, supaya
+//      tes bisa menegaskan HOST tujuan upload (cacat A: UPLOAD_BASE
+//      menunjuk upload.googleapis.com yang tidak melayani CORS;
+//      host yang benar www.googleapis.com). Harness sendiri tetap
+//      MENERIMA kedua host — CORS preflight adalah sifat browser
+//      dan tidak bisa dimodelkan jujur di lapisan fetch tiruan;
+//      yang ditangkap tes adalah host yang TERCATAT, bukan
+//      penolakan harness.
+// Kedua perluasan ini sengaja TIDAK mengubah perilaku endpoint
+// lain: satu-satunya perubahan penerimaan adalah body multipart
+// yang memang ditolak server asli.
 
 export interface FakeFile {
   id: string;
@@ -54,6 +77,10 @@ export interface RecordedRequest {
   uploadType: string | null;
   /** Body mentah bila string, selain itu "" — perluasan (b). */
   body: string;
+  /** Hostname URL tujuan (mis. www.googleapis.com) — perluasan (d). */
+  host: string;
+  /** Pathname URL tujuan (mis. /upload/drive/v3/files) — perluasan (d). */
+  path: string;
 }
 
 const FOLDER_MIME = "application/vnd.google-apps.folder";
@@ -130,6 +157,8 @@ export class FakeGoogleServer {
       authorization: headers.get("authorization"),
       uploadType: url.searchParams.get("uploadType"),
       body: bodyText,
+      host: url.hostname,
+      path: url.pathname,
     });
 
     if (url.hostname === "www.googleapis.com" || url.hostname === "upload.googleapis.com") {
@@ -140,6 +169,61 @@ export class FakeGoogleServer {
     }
     return new Response(JSON.stringify({ error: { message: `host tidak dikenal: ${url.hostname}` } }), { status: 404 });
   };
+
+  /**
+   * Parser multipart KETAT gaya UploadServer asli (perluasan (c)).
+   * Mengembalikan { metadata, content } bila body well-formed, atau
+   * null bila malformed. Syarat yang divalidasi — persis titik yang
+   * terbukti menolak body provider saat ini di server asli:
+   *  - header Content-Type permintaan memuat boundary, dan body
+   *    dibuka/ditutup delimiter boundary itu;
+   *  - tepat 2 bagian (metadata + isi);
+   *  - SETIAP bagian berbentuk: garis boundary, satu baris header
+   *    atau lebih, baris kosong, lalu isi — dan di antara headernya
+   *    WAJIB ada "Content-Type:". Bagian tanpa header (isi langsung
+   *    mengikuti garis boundary) = malformed, sama seperti respons
+   *    400 "Malformed multipart body." dari UploadServer asli.
+   *  - bagian pertama harus JSON metadata yang dapat di-parse.
+   */
+  private parseMultipartStrict(
+    raw: string,
+    init: RequestInit,
+  ): { metadata: Partial<FakeFile>; content: string } | null {
+    const headers = new Headers(init.headers ?? {});
+    const ct = headers.get("content-type") ?? "";
+    const boundaryMatch = ct.match(/boundary=([^\s;]+)/);
+    if (!boundaryMatch) return null;
+    const boundary = boundaryMatch[1].replace(/^"|"$/g, "");
+    const delimiter = `--${boundary}`;
+    if (!raw.startsWith(delimiter)) return null;
+    const segments = raw.split(delimiter);
+    // segments[0] = "" (sebelum delimiter pertama);
+    // segments terakhir = "--" penutup (boleh diikuti CRLF).
+    if (segments.length < 3) return null;
+    if (!segments[segments.length - 1].startsWith("--")) return null;
+    const partSegments = segments.slice(1, -1);
+    if (partSegments.length !== 2) return null;
+    const parts: string[] = [];
+    for (const seg of partSegments) {
+      if (!seg.startsWith("\r\n") || !seg.endsWith("\r\n")) return null;
+      const inner = seg.slice(2, -2);
+      const sep = inner.indexOf("\r\n\r\n");
+      if (sep === -1) return null; // tidak ada blok header + baris kosong
+      const headerLines = inner.slice(0, sep).split("\r\n");
+      const hasContentType = headerLines.some((l) =>
+        /^content-type\s*:/i.test(l.trim()),
+      );
+      if (!hasContentType) return null; // cacat B: bagian tanpa Content-Type
+      parts.push(inner.slice(sep + 4));
+    }
+    let metadata: Partial<FakeFile>;
+    try {
+      metadata = JSON.parse(parts[0]) as Partial<FakeFile>;
+    } catch {
+      return null;
+    }
+    return { metadata, content: parts[1] };
+  }
 
   private json(data: unknown, status = 200): Response {
     return new Response(JSON.stringify(data), {
@@ -210,19 +294,24 @@ export class FakeGoogleServer {
         return this.json(this.meta(file));
       }
       if (method === "POST" && uploadType === "multipart") {
-        // Multipart sederhana: bagian JSON = metadata, bagian lain = isi.
+        // Multipart KETAT (perluasan (c)): divalidasi seperti
+        // UploadServer asli. Body malformed -> 400 dengan body teks
+        // persis gaya asli, TANPA membuat berkas apa pun.
         const raw = typeof init.body === "string" ? init.body : bodyText;
-        const jsonMatch = raw.match(/\{[\s\S]*?\}/);
-        let meta: Partial<FakeFile> = {};
-        try { meta = jsonMatch ? JSON.parse(jsonMatch[0]) : {}; } catch { /* abaikan */ }
-        const afterJson = raw.slice(raw.indexOf(jsonMatch?.[0] ?? "") + (jsonMatch?.[0].length ?? 0));
-        const content = afterJson.replace(/^[\r\n-]+[^\r\n]*[\r\n]+/, "").replace(/[\r\n-]+[^\r\n]*--[\r\n]*$/, "");
+        const parsed = this.parseMultipartStrict(raw, init);
+        if (!parsed) {
+          return new Response("Malformed multipart body.", {
+            status: 400,
+            headers: { "content-type": "text/plain; charset=utf-8" },
+          });
+        }
+        const meta = parsed.metadata;
         const file: FakeFile = {
           id: this.nextId("file"),
           name: meta.name ?? "tanpa-nama",
           mimeType: meta.mimeType ?? "application/octet-stream",
           parents: meta.parents ?? ["root"],
-          content,
+          content: parsed.content,
           createdTime: new Date().toISOString(),
         };
         this.files.set(file.id, file);
