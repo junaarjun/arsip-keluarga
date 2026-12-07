@@ -123,10 +123,26 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
 
   async function listChildren(parentId: string): Promise<DriveMeta[]> {
     const q = `'${parentId}' in parents and trashed=false`;
-    const data = await requestJson<{ files?: DriveMeta[] }>(
-      `${DRIVE_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,parents,createdTime)`,
-    );
-    return data.files ?? [];
+    // Pencarian tekun (perbaikan indeks K-3): minta halaman sebesar
+    // yang wajar (1000 = maks Drive) DAN ikuti nextPageToken sampai
+    // habis — findChild tidak boleh melewatkan berkas/folder yang
+    // sudah ada hanya karena ia berada di luar halaman pertama.
+    const all: DriveMeta[] = [];
+    let pageToken: string | undefined;
+    do {
+      const fields = "files(id,name,mimeType,parents,createdTime),nextPageToken";
+      let url =
+        `${DRIVE_BASE}/files?q=${encodeURIComponent(q)}` +
+        `&fields=${encodeURIComponent(fields)}&pageSize=1000`;
+      if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
+      const data = await requestJson<{
+        files?: DriveMeta[];
+        nextPageToken?: string;
+      }>(url);
+      all.push(...(data.files ?? []));
+      pageToken = data.nextPageToken;
+    } while (pageToken);
+    return all;
   }
 
   async function findChild(
@@ -204,17 +220,30 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
     content: string,
     mimeType = mimeForName(name),
   ): Promise<DriveMeta> {
-    const meta = await requestJson<DriveMeta>(`${DRIVE_BASE}/files`, {
+    // Pembuatan ATOMIK (perbaikan indeks K-8/K-9): metadata + isi
+    // dalam SATU permintaan POST uploadType=multipart ke endpoint
+    // upload — tidak ada lagi POST metadata (berkas lahir 0 byte)
+    // diikuti PATCH media yang bila terputus menyisakan berkas
+    // hantu. Body dibangun sebagai STRING (kontrak harness Rio:
+    // parser multipart FakeGoogleServer hanya mendukung body
+    // string). Bagian isi mengikuti garis boundary secara langsung
+    // tanpa baris header terpisah: parser harness hanya menyisihkan
+    // garis boundary sesudah metadata, jadi baris header bagian isi
+    // akan tertangkap sebagai isi berkas dan merusak berkas JSON.
+    const boundary = "ArsipKeluargaBoundary7MA4YWxkTrZu0gW";
+    const metadata = JSON.stringify({ name, mimeType, parents: [parentId] });
+    const body =
+      `--${boundary}\r\n` +
+      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${metadata}\r\n` +
+      `--${boundary}\r\n` +
+      `${content}\r\n` +
+      `--${boundary}--`;
+    return requestJson<DriveMeta>(`${UPLOAD_BASE}/files?uploadType=multipart`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, mimeType, parents: [parentId] }),
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body,
     });
-    await request(`${UPLOAD_BASE}/files/${encodeURIComponent(meta.id)}?uploadType=media`, {
-      method: "PATCH",
-      headers: { "Content-Type": mimeType },
-      body: content,
-    });
-    return meta;
   }
 
   async function updateFileContent(fileId: string, content: string): Promise<void> {
@@ -307,6 +336,17 @@ export function createGoogleProvider(deps: GoogleProviderDeps): ArsipProvider {
       return clone(fresh);
     }
     const raw = await downloadFile(file.id);
+    if (raw.trim() === "") {
+      // Pulih-sendiri (perbaikan indeks K-4/K-5): konten kosong /
+      // hanya spasi = belum terinisialisasi (sisa pembuatan dua
+      // langkah lama yang terputus), BUKAN korup. Tulis indeks awal
+      // lewat jalur tulis yang ada lalu kembalikan indeks awal itu.
+      // Konten non-kosong yang rusak tetap melempar F-08 di bawah
+      // dan tidak pernah ditimpa.
+      const fresh = initialIndex();
+      await writeIndex(fresh);
+      return clone(fresh);
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
