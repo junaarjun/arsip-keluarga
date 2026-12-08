@@ -20,7 +20,6 @@ import {
   VIEW_TITLES,
 } from "./components/chrome";
 import type { View } from "./components/chrome";
-import { DRAFT_LABEL } from "./lib/ui";
 import {
   createAttemptState,
   createPinRecord,
@@ -441,8 +440,6 @@ function PinGate({ onUnlock }: { onUnlock: () => void }) {
       </p>
       <p style={{ fontSize: 12, color: "#6b7280", textAlign: "center" }}>
         Biometrik — tahap berikutnya (belum aktif)
-        <br />
-        Status: {DRAFT_LABEL}
       </p>
     </div>
   );
