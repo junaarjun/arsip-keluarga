@@ -8,8 +8,6 @@ import { TextField } from "@heroui/react/textfield";
 import { toast } from "@heroui/react/toast";
 import { createIndexCache, disconnectSession, revoke, useArsipData } from "../data";
 import type { ArsipIndex } from "../data";
-import { DRAFT_LABEL } from "../lib/ui";
-
 function Group({
   title,
   children,
@@ -291,7 +289,7 @@ export function Pengaturan({
       </Group>
 
       <p style={{ fontSize: 12, color: "#6b7280" }}>
-        Arsip Keluarga • Status: {DRAFT_LABEL}. Auto-lock 5 menit aktif
+        Arsip Keluarga • Auto-lock 5 menit aktif
         (ikut menghapus token Google dari memori); biometrik belum aktif.
       </p>
 
