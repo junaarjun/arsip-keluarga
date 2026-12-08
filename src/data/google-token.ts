@@ -60,7 +60,11 @@ export interface GisTokenResponse {
 }
 
 export interface GisTokenClient {
-  requestAccessToken: (opts?: { prompt?: string; scope?: string }) => void;
+  requestAccessToken: (opts?: {
+    prompt?: string;
+    scope?: string;
+    login_hint?: string;
+  }) => void;
 }
 
 export interface GisApi {
@@ -363,11 +367,22 @@ export function createGoogleTokenSource(
 
   /**
    * Inti perolehan token: TEPAT SATU initTokenClient + SATU
-   * requestAccessToken({ prompt: "" }). Dipakai connect() (gestur)
-   * dan trySilentConnect() (senyap) — perbedaan keduanya hanya
-   * pemicu dan penanganan kegagalan, bukan alur GIS-nya.
+   * requestAccessToken. Dipakai connect() (gestur) dan
+   * trySilentConnect() (senyap) dengan KONFIGURASI TERPISAH
+   * (diagnosis Bimo P-0/K-1/K-2):
+   * - Jalur gestur: requestAccessToken({ prompt: "" }) persis,
+   *   tanpa login_hint — perilaku terbukti tidak berubah.
+   * - Jalur senyap: requestAccessToken({ prompt: "none",
+   *   login_hint: <emailHint penanda> }) — "none" adalah mode
+   *   tanpa-UI terdokumentasi; login_hint dari penanda sesi
+   *   (readMarker()?.emailHint, data non-rahasia — BUKAN
+   *   kredensial, M-01 utuh). Bila emailHint null/kosong, kunci
+   *   login_hint TIDAK dikirim sama sekali.
    */
-  async function requestToken(scopeGroup: ScopeGroup): Promise<void> {
+  async function requestToken(
+    scopeGroup: ScopeGroup,
+    silent = false,
+  ): Promise<void> {
     const scope = SCOPES[scopeGroup];
     let gis: GisApi;
     try {
@@ -414,7 +429,16 @@ export function createGoogleTokenSource(
           );
         },
       });
-      client.requestAccessToken({ prompt: "" });
+      if (silent) {
+        const emailHint = readMarker()?.emailHint;
+        client.requestAccessToken(
+          emailHint
+            ? { prompt: "none", login_hint: emailHint }
+            : { prompt: "none" },
+        );
+      } else {
+        client.requestAccessToken({ prompt: "" });
+      }
     });
   }
 
@@ -437,7 +461,7 @@ export function createGoogleTokenSource(
   ): Promise<boolean> {
     if (!hasSessionMarker()) return false;
     try {
-      await requestToken(scopeGroup);
+      await requestToken(scopeGroup, true);
     } catch {
       clear();
       return false;
