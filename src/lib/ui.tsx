@@ -52,9 +52,6 @@ export function monthName(m: number | string): string {
   return MONTH_NAMES[Number(m) - 1] || String(m);
 }
 
-export const DRAFT_LABEL =
-  "Draf migrasi HeroUI — data contoh • Visual lolos QC Frank dengan catatan";
-
 /* Ikon SVG inline — gaya sama seperti vanilla (stroke 1.9, 24x24).
  * F-04 (vonis Satria, tahap-b/vonis-f04-satria.md §1): dirender sebagai
  * elemen JSX React sungguhan — TIDAK ada HTML mentah yang disisipkan;
