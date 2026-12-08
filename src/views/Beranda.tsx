@@ -4,7 +4,7 @@ import { Skeleton } from "@heroui/react/skeleton";
 import type { ArsipDocument, ArsipIndex } from "../data";
 import { ExpiryBadge, NotConnectedPanel } from "../components/chrome";
 import type { View } from "../components/chrome";
-import { DRAFT_LABEL, Icon, catIconName, daysLeft, fmtDate } from "../lib/ui";
+import { Icon, catIconName, daysLeft, fmtDate } from "../lib/ui";
 
 export function BerandaSkeleton() {
   return (
@@ -169,7 +169,7 @@ export function Beranda({
         </div>
       )}
       <p style={{ marginTop: 16, fontSize: 12, color: "#6b7280" }}>
-        Total {docs.length} dokumen • Status tampilan: {DRAFT_LABEL}
+        Total {docs.length} dokumen
       </p>
     </div>
   );
